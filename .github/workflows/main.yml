@@ -3,67 +3,129 @@ name: RDP
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  secure-rdp:
+  rdp:
     runs-on: windows-latest
     timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
     steps:
-      - name: Configure RDP
-        shell: powershell
+      - name: RDP settings (no idle timeout, no sleep)
+        shell: pwsh
         run: |
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 1 -Force
-
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
+          $ts = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          Set-ItemProperty $ts -Name fDenyTSConnections -Value 0 -Force
+          Set-ItemProperty "$ts\WinStations\RDP-Tcp" -Name UserAuthentication -Value 1 -Force
+          $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          New-Item $pol -Force | Out-Null
+          foreach ($n in 'MaxIdleTime','MaxDisconnectionTime','MaxConnectionTime') {
+            Set-ItemProperty $pol -Name $n -Value 0 -Type DWord -Force
+          }
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" | Out-Null
           netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389 remoteip=100.64.0.0/10
+          Restart-Service TermService -Force
 
-          Restart-Service -Name TermService -Force
-
-      - name: Create RDP User
-        shell: powershell
+      - name: Create RDP user (random password)
+        shell: pwsh
         run: |
           $chars = [char[]](48..57) + [char[]](65..90) + [char[]](97..122)
-          $password = -join ($chars | Get-Random -Count 14) + "@1aA"
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-          echo "RDP_PASS=$password" >> $env:GITHUB_ENV
+          $pass = (-join ($chars | Get-Random -Count 14)) + "@1aA"
+          $sec = ConvertTo-SecureString $pass -AsPlainText -Force
+          New-LocalUser -Name RDP -Password $sec -AccountNeverExpires -PasswordNeverExpires
+          Add-LocalGroupMember -Group Administrators -Member RDP
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member RDP
+          echo "RDP_PASS=$pass" >> $env:GITHUB_ENV
+
+      - name: Restore saved work
+        shell: pwsh
+        run: |
+          git config --system --add safe.directory '*'
+          $url = "https://x-access-token:$env:GH_TOKEN@github.com/${{ github.repository }}.git"
+          git clone --branch rdp-data --single-branch $url C:\work 2>$null
+          if (-not (Test-Path C:\work\.git)) {
+            New-Item -ItemType Directory C:\work -Force | Out-Null
+            git -C C:\work init -b rdp-data
+            git -C C:\work remote add origin $url
+          }
+          git -C C:\work config user.email "rdp@local"
+          git -C C:\work config user.name "rdp"
+          if (-not (Test-Path C:\work\.gitignore)) {
+            "build/`n.dart_tool/`nnode_modules/`n*.apk`n*.aab" | Set-Content C:\work\.gitignore
+          }
+          @'
+          Set-Location C:\work
+          git add -A 2>$null
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "auto-sync $(Get-Date -Format s)" | Out-Null
+            git push origin HEAD:rdp-data --force 2>&1 | Out-Null
+          }
+          '@ | Set-Content C:\sync.ps1
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Tools for RDP user (PATH, SDK, licenses, VS Code)
+        shell: pwsh
+        run: |
+          $sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { $env:ANDROID_SDK_ROOT }
+          [Environment]::SetEnvironmentVariable('ANDROID_HOME', $sdk, 'Machine')
+          [Environment]::SetEnvironmentVariable('JAVA_HOME', $env:JAVA_HOME, 'Machine')
+          $add = "$env:FLUTTER_ROOT\bin;$env:JAVA_HOME\bin;$sdk\platform-tools"
+          $cur = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+          [Environment]::SetEnvironmentVariable('Path', "$cur;$add", 'Machine')
+          1..20 | ForEach-Object { 'y' } | flutter doctor --android-licenses | Out-Null
+          choco install vscode -y --no-progress | Out-Null
 
       - name: Install Tailscale
-        shell: powershell
+        shell: pwsh
         run: |
-          $installer = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $installer
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installer`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installer -Force
+          $f = "$env:TEMP\ts.msi"
+          Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi" -OutFile $f
+          Start-Process msiexec.exe -ArgumentList "/i","`"$f`"","/quiet","/norestart" -Wait
 
       - name: Connect Tailscale
-        shell: powershell
+        shell: pwsh
         run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $ts up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = (& $ts ip -4) | Select-Object -First 1
-              Start-Sleep -Seconds 5
-              $retries++
+          $t = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $t up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-rdp
+          $ip = $null; $i = 0
+          while (-not $ip -and $i -lt 10) {
+            $ip = (& $t ip -4) | Select-Object -First 1
+            Start-Sleep 5; $i++
           }
-          if (-not $tsIP) { Write-Error "Tailscale IP not assigned"; exit 1 }
-          echo "TS_IP=$tsIP" >> $env:GITHUB_ENV
+          if (-not $ip) { Write-Error "No Tailscale IP"; exit 1 }
+          echo "TS_IP=$ip" >> $env:GITHUB_ENV
 
-      - name: Keep Alive
-        shell: powershell
+      - name: Keep alive + auto-save every 3 min
+        shell: pwsh
         run: |
-          Write-Host "=== RDP ACCESS ==="
-          Write-Host "Address : $env:TS_IP"
+          Write-Host "=== RDP READY ==="
+          Write-Host "Address : gh-rdp  (or $env:TS_IP)"
           Write-Host "Username: RDP"
           Write-Host "Password: $env:RDP_PASS"
-          Write-Host "=================="
+          Write-Host "================="
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active"
-              Start-Sleep -Seconds 300
+            Start-Sleep 180
+            & C:\sync.ps1
+            Write-Host "[$(Get-Date)] alive + saved"
           }
+
+      - name: Final save
+        if: always()
+        shell: pwsh
+        run: |
+          & C:\sync.ps1
